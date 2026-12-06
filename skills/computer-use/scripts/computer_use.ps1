@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
-  Zero-dependency Windows Computer Use engine for Google Antigravity.
+  Zero-dependency Windows Computer Use engine for Google Antigravity (v1.1.0).
 .DESCRIPTION
   Provides DPI-aware screen capture, Set-of-Marks (SoM) visual grounding,
   Windows UI Automation inspection/invocation, reliable window management,
+  anti-occlusion & foreground verification, policy guardrails (app blocklist/
+  whitelist, dangerous keyword/hotkey confirmation, ReadOnly mode, unrule mode),
   clipboard helpers, mouse/keyboard SendInput control, and JSONL audit logging.
 #>
 [CmdletBinding()]
@@ -11,6 +13,9 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet(
         'list-actions',
+        'policy-status',
+        'check-guard',
+        'unrule',
         'screen-info',
         'screenshot',
         'annotate',
@@ -62,6 +67,7 @@ param(
     [switch]$Grid,
     [int]$GridStep = 100,
     [switch]$WindowOnly,
+    [switch]$UsePrintWindow,
     [int]$MaxWidth = 0,
     [switch]$AllControls,
 
@@ -82,7 +88,22 @@ param(
     [int]$MaxDepth = 6,
     [int]$MaxNodes = 80,
     [int]$Ms = 500,
-    [string]$LogFile = ''
+    [string]$LogFile = '',
+
+    [string]$PolicyFile = '',
+    [string]$UnruleFile = '',
+    [switch]$ReadOnly,
+    [switch]$NonInteractive,
+    [switch]$ConfirmDangerous,
+    [switch]$Unrule,
+    [switch]$Enable,
+    [switch]$Disable,
+    [string]$Reason = '',
+    [int]$DurationMinutes = 30,
+    [switch]$IgnoreOcclusion,
+    [switch]$NoRefocus,
+    [string]$TargetAction = '',
+    [string]$ProcessName = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -159,6 +180,15 @@ public static class ComputerUseNative
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr WindowFromPoint(POINT Point);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")]
@@ -224,6 +254,8 @@ public static class ComputerUseNative
     public const int SW_MINIMIZE = 6;
     public const int SW_RESTORE = 9;
     public const uint WM_CLOSE = 0x0010;
+    public const uint GA_ROOT = 2;
+    public const uint PW_RENDERFULLCONTENT = 2;
 
     public const int VK_ESCAPE = 0x1B;
 
@@ -239,7 +271,6 @@ public static class ComputerUseNative
         }
         catch
         {
-            // Older Windows builds may not export SetProcessDpiAwarenessContext
         }
         try
         {
@@ -261,6 +292,48 @@ public static class ComputerUseNative
         {
             throw new OperationCanceledException("Fail-safe triggered: cursor is at (0,0).");
         }
+    }
+
+    public static string ReadWindowTitle(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) return string.Empty;
+        int len = GetWindowTextLength(hWnd);
+        if (len <= 0) return string.Empty;
+        var sb = new StringBuilder(len + 1);
+        GetWindowText(hWnd, sb, sb.Capacity);
+        return sb.ToString().Trim();
+    }
+
+    public static IntPtr GetRootForegroundWindow()
+    {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr root = GetAncestor(fg, GA_ROOT);
+        return root != IntPtr.Zero ? root : fg;
+    }
+
+    public static WindowInfo GetRootWindowAtPoint(int x, int y)
+    {
+        POINT pt = new POINT { X = x, Y = y };
+        IntPtr h = WindowFromPoint(pt);
+        if (h == IntPtr.Zero) return null;
+        IntPtr root = GetAncestor(h, GA_ROOT);
+        if (root == IntPtr.Zero) root = h;
+        uint pid;
+        GetWindowThreadProcessId(root, out pid);
+        RECT r;
+        GetWindowRect(root, out r);
+        return new WindowInfo
+        {
+            Hwnd = root.ToInt64(),
+            Pid = pid,
+            Title = ReadWindowTitle(root),
+            Left = r.Left,
+            Top = r.Top,
+            Width = r.Right - r.Left,
+            Height = r.Bottom - r.Top,
+            Minimized = IsIconic(root)
+        };
     }
 
     public static bool FocusWindow(IntPtr hWnd)
@@ -373,11 +446,7 @@ public static class ComputerUseNative
         EnumWindows((hWnd, lParam) =>
         {
             if (!IsWindowVisible(hWnd)) return true;
-            int len = GetWindowTextLength(hWnd);
-            if (len <= 0) return true;
-            var sb = new StringBuilder(len + 1);
-            GetWindowText(hWnd, sb, sb.Capacity);
-            string title = sb.ToString().Trim();
+            string title = ReadWindowTitle(hWnd);
             if (string.IsNullOrEmpty(title)) return true;
             uint pid;
             GetWindowThreadProcessId(hWnd, out pid);
@@ -404,6 +473,20 @@ public static class ComputerUseNative
 
 [ComputerUseNative]::EnableDpiAwareness()
 
+$script:MutatingActions = @(
+    'focus', 'launch', 'window-state', 'close-window',
+    'invoke', 'set-value', 'move', 'click', 'click-id',
+    'drag', 'scroll', 'type', 'hotkey', 'clipboard-set'
+)
+
+$script:ImpactChecklist = @(
+    'User Impact: assess reversibility, data loss risk, and unintended user disruption.',
+    'Personal & Organizational Interests: check credential, privacy, financial, and compliance exposure.',
+    'System Performance: evaluate CPU, memory, disk load, and risk of freezing active tasks.',
+    'Computer Security & Integrity: check firewall, defender, privilege, registry, and untrusted execution risk.',
+    'Blast Radius & Fallback: identify worst-case failure mode and concrete recovery path before acting.'
+)
+
 function Write-AuditLog {
     param(
         [string]$ActionName,
@@ -429,8 +512,526 @@ function Write-AuditLog {
         $line = $entry | ConvertTo-Json -Compress -Depth 4
         Add-Content -Path $path -Value $line -Encoding UTF8
     } catch {
-        # Audit logging must not break primary automation unless disk fails critically
     }
+}
+
+function Resolve-PolicyPath {
+    if (-not [string]::IsNullOrWhiteSpace($PolicyFile)) {
+        return $PolicyFile
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:COMPUTER_USE_POLICY)) {
+        return $env:COMPUTER_USE_POLICY
+    }
+    $skillRoot = Split-Path -Parent $PSScriptRoot
+    return (Join-Path $skillRoot 'policy.json')
+}
+
+function Get-DefaultPolicyObject {
+    return [pscustomobject]@{
+        Version                   = '1.1.0'
+        ReadOnly                  = $false
+        ConfirmMode               = 'popup'
+        RequireOcclusionCheck     = $true
+        AutoRefocusOnOcclusion    = $true
+        RequireForegroundForInput = $true
+        BlockedProcesses          = @('regedit', 'mmc', 'SecHealthUI', 'Taskmgr', 'KeePass', 'KeePassXC', '1Password', 'Bitwarden')
+        BlockedWindowTitles       = @('Windows Security', 'Registry Editor', 'BitLocker', 'Credential Manager', 'Password Manager', 'Internet Banking')
+        AllowedProcesses          = @()
+        DangerousKeywords         = @('delete', 'remove', 'uninstall', 'format', 'erase', 'wipe', 'permanently', 'send', 'pay', 'purchase', 'checkout', 'transfer', 'submit', 'confirm', 'password', 'reset', 'shutdown', 'restart', 'sign out', 'grant', 'allow access')
+        DangerousHotkeys          = @('Alt+F4', 'Shift+Delete', 'Shift+Del', 'Win+L', 'Win+X')
+    }
+}
+
+function Get-ActivePolicy {
+    $path = Resolve-PolicyPath
+    $defaults = Get-DefaultPolicyObject
+    if ($path -and (Test-Path $path)) {
+        $raw = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $confirmMode = if ($raw.ConfirmMode) { [string]$raw.ConfirmMode } else { $defaults.ConfirmMode }
+        $reqOcc = if ($null -ne $raw.RequireOcclusionCheck) { [bool]$raw.RequireOcclusionCheck } else { $true }
+        $autoRefocus = if ($null -ne $raw.AutoRefocusOnOcclusion) { [bool]$raw.AutoRefocusOnOcclusion } else { $true }
+        $reqFg = if ($null -ne $raw.RequireForegroundForInput) { [bool]$raw.RequireForegroundForInput } else { $true }
+        $ro = if ($null -ne $raw.ReadOnly) { [bool]$raw.ReadOnly } else { $false }
+        return [pscustomobject]@{
+            PolicyPath                = (Resolve-Path $path).Path
+            Version                   = if ($raw.Version) { [string]$raw.Version } else { '1.1.0' }
+            ReadOnly                  = $ro
+            ConfirmMode               = $confirmMode.ToLowerInvariant()
+            RequireOcclusionCheck     = $reqOcc
+            AutoRefocusOnOcclusion    = $autoRefocus
+            RequireForegroundForInput = $reqFg
+            BlockedProcesses          = @($raw.BlockedProcesses)
+            BlockedWindowTitles       = @($raw.BlockedWindowTitles)
+            AllowedProcesses          = @($raw.AllowedProcesses)
+            DangerousKeywords         = @($raw.DangerousKeywords)
+            DangerousHotkeys          = @($raw.DangerousHotkeys)
+        }
+    }
+    return [pscustomobject]@{
+        PolicyPath                = ''
+        Version                   = $defaults.Version
+        ReadOnly                  = $defaults.ReadOnly
+        ConfirmMode               = $defaults.ConfirmMode
+        RequireOcclusionCheck     = $defaults.RequireOcclusionCheck
+        AutoRefocusOnOcclusion    = $defaults.AutoRefocusOnOcclusion
+        RequireForegroundForInput = $defaults.RequireForegroundForInput
+        BlockedProcesses          = @($defaults.BlockedProcesses)
+        BlockedWindowTitles       = @($defaults.BlockedWindowTitles)
+        AllowedProcesses          = @($defaults.AllowedProcesses)
+        DangerousKeywords         = @($defaults.DangerousKeywords)
+        DangerousHotkeys          = @($defaults.DangerousHotkeys)
+    }
+}
+
+function Resolve-UnrulePath {
+    if (-not [string]::IsNullOrWhiteSpace($UnruleFile)) {
+        return $UnruleFile
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:COMPUTER_USE_UNRULE_FILE)) {
+        return $env:COMPUTER_USE_UNRULE_FILE
+    }
+    return (Join-Path $env:TEMP 'computer_use_unrule.json')
+}
+
+function Get-UnruleState {
+    $path = Resolve-UnrulePath
+    if ($Unrule) {
+        return [pscustomobject]@{
+            Active      = $true
+            Source      = 'flag'
+            StateFile   = $path
+            Reason      = if ($Reason) { $Reason } else { 'Explicit -Unrule switch' }
+            ActivatedAt = (Get-Date).ToString('o')
+            ExpiresAt   = $null
+        }
+    }
+    if ($path -and (Test-Path $path)) {
+        try {
+            $data = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($data.Active -eq $true) {
+                if (-not [string]::IsNullOrWhiteSpace($data.ExpiresAt)) {
+                    $exp = [DateTimeOffset]::Parse([string]$data.ExpiresAt)
+                    if ([DateTimeOffset]::UtcNow -gt $exp.ToUniversalTime()) {
+                        Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+                        return [pscustomobject]@{
+                            Active      = $false
+                            Source      = 'expired'
+                            StateFile   = $path
+                            Reason      = ''
+                            ActivatedAt = $null
+                            ExpiresAt   = $null
+                        }
+                    }
+                }
+                return [pscustomobject]@{
+                    Active      = $true
+                    Source      = 'session'
+                    StateFile   = $path
+                    Reason      = [string]$data.Reason
+                    ActivatedAt = [string]$data.ActivatedAt
+                    ExpiresAt   = $data.ExpiresAt
+                }
+            }
+        } catch {
+        }
+    }
+    return [pscustomobject]@{
+        Active      = $false
+        Source      = 'none'
+        StateFile   = $path
+        Reason      = ''
+        ActivatedAt = $null
+        ExpiresAt   = $null
+    }
+}
+
+function Normalize-HotkeyChord([string]$chord) {
+    if ([string]::IsNullOrWhiteSpace($chord)) { return '' }
+    $parts = $chord -split '\+'
+    $mods = New-Object System.Collections.Generic.List[string]
+    $keys = New-Object System.Collections.Generic.List[string]
+    foreach ($p in $parts) {
+        $t = $p.Trim().ToLowerInvariant()
+        switch ($t) {
+            'ctrl'    { if (-not $mods.Contains('Ctrl'))  { $mods.Add('Ctrl') } }
+            'control' { if (-not $mods.Contains('Ctrl'))  { $mods.Add('Ctrl') } }
+            'alt'     { if (-not $mods.Contains('Alt'))   { $mods.Add('Alt') } }
+            'shift'   { if (-not $mods.Contains('Shift')) { $mods.Add('Shift') } }
+            'win'     { if (-not $mods.Contains('Win'))   { $mods.Add('Win') } }
+            'lwin'    { if (-not $mods.Contains('Win'))   { $mods.Add('Win') } }
+            'rwin'    { if (-not $mods.Contains('Win'))   { $mods.Add('Win') } }
+            'del'     { $keys.Add('Delete') }
+            'delete'  { $keys.Add('Delete') }
+            'esc'     { $keys.Add('Esc') }
+            'escape'  { $keys.Add('Esc') }
+            'return'  { $keys.Add('Enter') }
+            'enter'   { $keys.Add('Enter') }
+            default   {
+                if ($t.Length -gt 0) {
+                    $keys.Add(($t.Substring(0, 1).ToUpperInvariant() + $t.Substring(1)))
+                }
+            }
+        }
+    }
+    $sortedMods = @($mods | Sort-Object)
+    $all = @($sortedMods) + @($keys)
+    return ($all -join '+')
+}
+
+function Strip-ExeSuffix([string]$procName) {
+    if ([string]::IsNullOrWhiteSpace($procName)) { return '' }
+    $leaf = [System.IO.Path]::GetFileNameWithoutExtension($procName.Trim())
+    return $leaf.ToLowerInvariant()
+}
+
+function Get-EffectiveReadOnly([object]$policy) {
+    if ($ReadOnly) { return $true }
+    if ($env:COMPUTER_USE_READONLY -eq '1') { return $true }
+    return [bool]$policy.ReadOnly
+}
+
+function Test-ActionGuard {
+    param(
+        [string]$EvalAction,
+        [string]$TargetTitle = '',
+        [string]$TargetProcess = '',
+        [string]$ControlName = '',
+        [string]$ControlAutoId = '',
+        [string]$HotkeyChord = '',
+        [object]$Policy = $null,
+        [object]$UnruleState = $null
+    )
+    if (-not $Policy) { $Policy = Get-ActivePolicy }
+    if (-not $UnruleState) { $UnruleState = Get-UnruleState }
+    $roActive = Get-EffectiveReadOnly $Policy
+    $isMutating = $script:MutatingActions -contains $EvalAction
+
+    if (-not $isMutating) {
+        return [pscustomobject]@{
+            Action               = $EvalAction
+            Allowed              = $true
+            RequiresConfirmation = $false
+            GuardType            = 'ReadAction'
+            MatchedRule          = ''
+            Reason               = 'Non-mutating action is always allowed.'
+            UnruleActive         = [bool]$UnruleState.Active
+            ReadOnly             = $roActive
+        }
+    }
+
+    if ($UnruleState.Active) {
+        return [pscustomobject]@{
+            Action               = $EvalAction
+            Allowed              = $true
+            RequiresConfirmation = $false
+            GuardType            = 'UnruleActive'
+            MatchedRule          = ''
+            Reason               = 'unrule full-authority mode is active.'
+            UnruleActive         = $true
+            ReadOnly             = $roActive
+        }
+    }
+
+    if ($roActive) {
+        return [pscustomobject]@{
+            Action               = $EvalAction
+            Allowed              = $false
+            RequiresConfirmation = $false
+            GuardType            = 'ReadOnly'
+            MatchedRule          = 'ReadOnly'
+            Reason               = "ReadOnly mode is enabled; mutating action '$EvalAction' is blocked."
+            UnruleActive         = $false
+            ReadOnly             = $true
+        }
+    }
+
+    $procNorm = Strip-ExeSuffix $TargetProcess
+    if (-not [string]::IsNullOrWhiteSpace($procNorm)) {
+        foreach ($bp in $Policy.BlockedProcesses) {
+            if (-not [string]::IsNullOrWhiteSpace($bp) -and $procNorm -eq (Strip-ExeSuffix $bp)) {
+                return [pscustomobject]@{
+                    Action               = $EvalAction
+                    Allowed              = $false
+                    RequiresConfirmation = $false
+                    GuardType            = 'BlockedProcess'
+                    MatchedRule          = [string]$bp
+                    Reason               = "Target process '$TargetProcess' is blocked by policy."
+                    UnruleActive         = $false
+                    ReadOnly             = $false
+                }
+            }
+        }
+        if ($Policy.AllowedProcesses.Count -gt 0) {
+            $isAllowed = $false
+            foreach ($ap in $Policy.AllowedProcesses) {
+                if (-not [string]::IsNullOrWhiteSpace($ap) -and $procNorm -eq (Strip-ExeSuffix $ap)) {
+                    $isAllowed = $true
+                    break
+                }
+            }
+            if (-not $isAllowed) {
+                return [pscustomobject]@{
+                    Action               = $EvalAction
+                    Allowed              = $false
+                    RequiresConfirmation = $false
+                    GuardType            = 'NotInAllowedProcesses'
+                    MatchedRule          = $procNorm
+                    Reason               = "Target process '$TargetProcess' is not in AllowedProcesses whitelist."
+                    UnruleActive         = $false
+                    ReadOnly             = $false
+                }
+            }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($TargetTitle)) {
+        foreach ($bt in $Policy.BlockedWindowTitles) {
+            if (-not [string]::IsNullOrWhiteSpace($bt) -and $TargetTitle.IndexOf([string]$bt, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return [pscustomobject]@{
+                    Action               = $EvalAction
+                    Allowed              = $false
+                    RequiresConfirmation = $false
+                    GuardType            = 'BlockedWindowTitle'
+                    MatchedRule          = [string]$bt
+                    Reason               = "Target window '$TargetTitle' matches blocked title rule '$bt'."
+                    UnruleActive         = $false
+                    ReadOnly             = $false
+                }
+            }
+        }
+    }
+
+    if ($EvalAction -eq 'hotkey' -and -not [string]::IsNullOrWhiteSpace($HotkeyChord)) {
+        $normInput = Normalize-HotkeyChord $HotkeyChord
+        foreach ($dh in $Policy.DangerousHotkeys) {
+            if (-not [string]::IsNullOrWhiteSpace($dh) -and $normInput -eq (Normalize-HotkeyChord ([string]$dh))) {
+                return [pscustomobject]@{
+                    Action               = $EvalAction
+                    Allowed              = $true
+                    RequiresConfirmation = $true
+                    GuardType            = 'DangerousHotkey'
+                    MatchedRule          = [string]$dh
+                    Reason               = "Hotkey '$HotkeyChord' matches dangerous hotkey '$dh'."
+                    UnruleActive         = $false
+                    ReadOnly             = $false
+                }
+            }
+        }
+    }
+
+    $keywordCheckActions = @('click-id', 'click', 'invoke', 'set-value', 'close-window')
+    if ($keywordCheckActions -contains $EvalAction) {
+        $haystack = (@($ControlName, $ControlAutoId, $TargetTitle) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' | '
+        if (-not [string]::IsNullOrWhiteSpace($haystack)) {
+            foreach ($kw in $Policy.DangerousKeywords) {
+                $kStr = [string]$kw
+                if (-not [string]::IsNullOrWhiteSpace($kStr) -and $haystack.IndexOf($kStr, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    return [pscustomobject]@{
+                        Action               = $EvalAction
+                        Allowed              = $true
+                        RequiresConfirmation = $true
+                        GuardType            = 'DangerousKeyword'
+                        MatchedRule          = $kStr
+                        Reason               = "Target '$haystack' matches sensitive keyword '$kStr'."
+                        UnruleActive         = $false
+                        ReadOnly             = $false
+                    }
+                }
+            }
+        }
+    }
+
+    return [pscustomobject]@{
+        Action               = $EvalAction
+        Allowed              = $true
+        RequiresConfirmation = $false
+        GuardType            = 'Allowed'
+        MatchedRule          = ''
+        Reason               = 'Action passed policy checks.'
+        UnruleActive         = $false
+        ReadOnly             = $false
+    }
+}
+
+function Show-ConfirmationPopup {
+    param(
+        [string]$PromptTitle,
+        [string]$PromptBody
+    )
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+    $owner.Size = New-Object System.Drawing.Size(1, 1)
+    $owner.Location = New-Object System.Drawing.Point(-10000, -10000)
+    $owner.ShowInTaskbar = $false
+    try {
+        $owner.Show()
+        $owner.Activate()
+        $res = [System.Windows.Forms.MessageBox]::Show(
+            $owner,
+            $PromptBody,
+            $PromptTitle,
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+        )
+        return ($res -eq [System.Windows.Forms.DialogResult]::Yes)
+    } finally {
+        $owner.Close()
+        $owner.Dispose()
+    }
+}
+
+function Assert-ActionAllowed {
+    param(
+        [string]$EvalAction,
+        [string]$TargetTitle = '',
+        [string]$TargetProcess = '',
+        [string]$ControlName = '',
+        [string]$ControlAutoId = '',
+        [string]$HotkeyChord = ''
+    )
+    $policy = Get-ActivePolicy
+    $unruleState = Get-UnruleState
+    $guard = Test-ActionGuard -EvalAction $EvalAction -TargetTitle $TargetTitle -TargetProcess $TargetProcess -ControlName $ControlName -ControlAutoId $ControlAutoId -HotkeyChord $HotkeyChord -Policy $policy -UnruleState $unruleState
+
+    if (-not $guard.Allowed) {
+        Write-AuditLog -ActionName 'guard-blocked' -Details @{
+            TargetAction = $EvalAction; GuardType = $guard.GuardType; MatchedRule = $guard.MatchedRule; Title = $TargetTitle; Process = $TargetProcess
+        }
+        throw "$($guard.GuardType): $($guard.Reason)"
+    }
+
+    if ($guard.RequiresConfirmation -and -not $ConfirmDangerous -and $policy.ConfirmMode -ne 'off') {
+        $isNonInteractive = $NonInteractive -or ($env:COMPUTER_USE_NONINTERACTIVE -eq '1') -or (-not [Environment]::UserInteractive)
+        if ($policy.ConfirmMode -eq 'block' -or $isNonInteractive) {
+            Write-AuditLog -ActionName 'guard-confirmation-blocked' -Details @{
+                TargetAction = $EvalAction; GuardType = $guard.GuardType; MatchedRule = $guard.MatchedRule; Title = $TargetTitle
+            }
+            throw "GuardBlocked: $($guard.Reason) Re-run interactively or pass -ConfirmDangerous after user approval."
+        }
+
+        $body = "Antigravity Computer Use wants to run a sensitive action:`r`n`r`n" +
+                "Action: $EvalAction`r`n" +
+                "Window: $TargetTitle ($TargetProcess)`r`n" +
+                "Control: $ControlName`r`n" +
+                "Rule: $($guard.GuardType) [$($guard.MatchedRule)]`r`n`r`n" +
+                "Allow this action?"
+        $approved = Show-ConfirmationPopup -PromptTitle 'Antigravity Computer Use - Confirmation' -PromptBody $body
+        if (-not $approved) {
+            Write-AuditLog -ActionName 'guard-user-declined' -Details @{
+                TargetAction = $EvalAction; GuardType = $guard.GuardType; MatchedRule = $guard.MatchedRule
+            }
+            throw "UserDeclined: User declined $($guard.GuardType) [$($guard.MatchedRule)] for action '$EvalAction'."
+        }
+        Write-AuditLog -ActionName 'guard-user-confirmed' -Details @{
+            TargetAction = $EvalAction; GuardType = $guard.GuardType; MatchedRule = $guard.MatchedRule
+        }
+    }
+
+    return $guard
+}
+
+function Get-ProcessNameSafe([uint32]$procId) {
+    if ($procId -le 0) { return '' }
+    try {
+        return (Get-Process -Id $procId -ErrorAction Stop).ProcessName
+    } catch {
+        return ''
+    }
+}
+
+function Get-WindowMetadataByHandle([IntPtr]$hWnd) {
+    if ($hWnd -eq [IntPtr]::Zero) {
+        return [pscustomobject]@{ Hwnd = 0; Pid = 0; Process = ''; Title = '' }
+    }
+    [uint32]$procId = 0
+    [ComputerUseNative]::GetWindowThreadProcessId($hWnd, [ref]$procId) | Out-Null
+    return [pscustomobject]@{
+        Hwnd    = $hWnd.ToInt64()
+        Pid     = $procId
+        Process = Get-ProcessNameSafe $procId
+        Title   = [ComputerUseNative]::ReadWindowTitle($hWnd)
+    }
+}
+
+function Assert-PointNotOccluded {
+    param(
+        [long]$TargetHwnd,
+        [string]$TargetTitle,
+        [int]$CheckX,
+        [int]$CheckY
+    )
+    if ($IgnoreOcclusion -or $TargetHwnd -le 0) { return }
+    $policy = Get-ActivePolicy
+    if (-not $policy.RequireOcclusionCheck) { return }
+
+    $top = [ComputerUseNative]::GetRootWindowAtPoint($CheckX, $CheckY)
+    if ($null -eq $top) { return }
+    if ($top.Hwnd -eq $TargetHwnd) { return }
+
+    if ($policy.AutoRefocusOnOcclusion -and -not $NoRefocus) {
+        [ComputerUseNative]::FocusWindow([IntPtr]$TargetHwnd) | Out-Null
+        Start-Sleep -Milliseconds 120
+        $top = [ComputerUseNative]::GetRootWindowAtPoint($CheckX, $CheckY)
+        if ($null -ne $top -and $top.Hwnd -eq $TargetHwnd) {
+            return
+        }
+    }
+
+    $otherProc = if ($top) { Get-ProcessNameSafe $top.Pid } else { '' }
+    $otherTitle = if ($top) { $top.Title } else { '' }
+    $otherPid = if ($top) { $top.Pid } else { 0 }
+    Write-AuditLog -ActionName 'occlusion-blocked' -Details @{
+        X = $CheckX; Y = $CheckY; TargetTitle = $TargetTitle; CoveringTitle = $otherTitle; CoveringProcess = $otherProc
+    }
+    throw "OccludedByWindow: Point ($CheckX,$CheckY) is covered by '$otherTitle' (PID $otherPid, Process '$otherProc') instead of target '$TargetTitle'."
+}
+
+function Assert-TargetForeground {
+    param(
+        [long]$TargetHwnd,
+        [string]$TargetTitle
+    )
+    if ($IgnoreOcclusion -or $TargetHwnd -le 0) { return }
+    $policy = Get-ActivePolicy
+    if (-not $policy.RequireForegroundForInput) { return }
+
+    $fg = [ComputerUseNative]::GetRootForegroundWindow()
+    if ($fg.ToInt64() -eq $TargetHwnd) { return }
+
+    if ($policy.AutoRefocusOnOcclusion -and -not $NoRefocus) {
+        [ComputerUseNative]::FocusWindow([IntPtr]$TargetHwnd) | Out-Null
+        Start-Sleep -Milliseconds 120
+        $fg = [ComputerUseNative]::GetRootForegroundWindow()
+        if ($fg.ToInt64() -eq $TargetHwnd) { return }
+    }
+
+    $fgMeta = Get-WindowMetadataByHandle $fg
+    Write-AuditLog -ActionName 'focus-mismatch-blocked' -Details @{
+        TargetTitle = $TargetTitle; ForegroundTitle = $fgMeta.Title; ForegroundProcess = $fgMeta.Process
+    }
+    throw "FocusMismatch: Foreground window is '$($fgMeta.Title)' (Process '$($fgMeta.Process)') instead of target '$TargetTitle'."
+}
+
+function Probe-PointTarget([int]$px, [int]$py) {
+    $res = [pscustomobject]@{ Title = ''; Process = ''; ControlName = ''; ControlAutoId = '' }
+    try {
+        $top = [ComputerUseNative]::GetRootWindowAtPoint($px, $py)
+        if ($top) {
+            $res.Title = $top.Title
+            $res.Process = Get-ProcessNameSafe $top.Pid
+        }
+        Initialize-UIA
+        $pt = New-Object System.Windows.Point($px, $py)
+        $el = [System.Windows.Automation.AutomationElement]::FromPoint($pt)
+        if ($el) {
+            $res.ControlName = $el.Current.Name
+            $res.ControlAutoId = $el.Current.AutomationId
+        }
+    } catch {
+    }
+    return $res
 }
 
 function Resolve-VirtualKey([string]$token) {
@@ -507,8 +1108,7 @@ function Get-AllWindowRecords {
     $wins = [ComputerUseNative]::ListWindows()
     $out = @()
     foreach ($w in $wins) {
-        $procName = ''
-        try { $procName = (Get-Process -Id $w.Pid -ErrorAction Stop).ProcessName } catch {}
+        $procName = Get-ProcessNameSafe $w.Pid
         $out += [pscustomobject]@{
             Hwnd      = $w.Hwnd
             Pid       = $w.Pid
@@ -641,7 +1241,6 @@ function Get-UiaElements {
                 }
             }
         } catch {
-            # Skip transient UIA nodes
         }
     }
     return $nodes
@@ -717,22 +1316,44 @@ function Resolve-TargetElement {
         if (-not $match) {
             throw "Element Id $($Id.Value) not found in '$sf'."
         }
-        $hWnd = Resolve-TargetHandle
-        $nodes = Get-UiaElements -Handle $hWnd -DepthLimit $MaxDepth -NodeLimit ($MaxNodes * 2) -InteractiveOnly $false
-        $uiaMatch = $nodes | Where-Object {
-            $_.CenterX -eq $match.CenterX -and $_.CenterY -eq $match.CenterY -and $_.ControlType -eq $match.ControlType
-        } | Select-Object -First 1
-        if (-not $uiaMatch) {
-            $uiaMatch = $nodes | Where-Object {
-                [Math]::Abs($_.CenterX - $match.CenterX) -le 4 -and [Math]::Abs($_.CenterY - $match.CenterY) -le 4
-            } | Select-Object -First 1
+
+        $targetHwnd = if ($som.TargetHwnd) { [long]$som.TargetHwnd } else { 0 }
+        $targetTitle = if ($som.TargetTitle) { [string]$som.TargetTitle } else { '' }
+        $targetProc = if ($som.TargetProcess) { [string]$som.TargetProcess } else { '' }
+
+        $hWnd = if ($targetHwnd -gt 0 -and [string]::IsNullOrWhiteSpace($Title) -and $TargetPid -le 0) {
+            [IntPtr]$targetHwnd
+        } else {
+            Resolve-TargetHandle
         }
+        $meta = Get-WindowMetadataByHandle $hWnd
+        if ([string]::IsNullOrWhiteSpace($targetTitle)) { $targetTitle = $meta.Title }
+        if ([string]::IsNullOrWhiteSpace($targetProc)) { $targetProc = $meta.Process }
+        if ($targetHwnd -le 0) { $targetHwnd = $meta.Hwnd }
+
+        $uiaMatch = $null
+        try {
+            $nodes = Get-UiaElements -Handle $hWnd -DepthLimit $MaxDepth -NodeLimit ($MaxNodes * 2) -InteractiveOnly $false
+            $uiaMatch = $nodes | Where-Object {
+                $_.CenterX -eq $match.CenterX -and $_.CenterY -eq $match.CenterY -and $_.ControlType -eq $match.ControlType
+            } | Select-Object -First 1
+            if (-not $uiaMatch) {
+                $uiaMatch = $nodes | Where-Object {
+                    [Math]::Abs($_.CenterX - $match.CenterX) -le 4 -and [Math]::Abs($_.CenterY - $match.CenterY) -le 4
+                } | Select-Object -First 1
+            }
+        } catch {}
+
         return [pscustomobject]@{
-            UiaNode = $uiaMatch
-            CenterX = [int]$match.CenterX
-            CenterY = [int]$match.CenterY
-            Label   = $match.Name
-            Type    = $match.ControlType
+            UiaNode       = $uiaMatch
+            CenterX       = [int]$match.CenterX
+            CenterY       = [int]$match.CenterY
+            Label         = [string]$match.Name
+            AutomationId  = [string]$match.AutomationId
+            Type          = [string]$match.ControlType
+            TargetHwnd    = $targetHwnd
+            TargetTitle   = $targetTitle
+            TargetProcess = $targetProc
         }
     }
 
@@ -741,6 +1362,7 @@ function Resolve-TargetElement {
     }
 
     $hWnd = Resolve-TargetHandle
+    $meta = Get-WindowMetadataByHandle $hWnd
     $nodes = Get-UiaElements -Handle $hWnd -DepthLimit $MaxDepth -NodeLimit 300 -InteractiveOnly $false
     $candidates = $nodes | Where-Object {
         ($_.Name -like "*$Name*" -or $_.AutomationId -like "*$Name*") -and
@@ -751,11 +1373,15 @@ function Resolve-TargetElement {
         throw "No UIA control matched Name='$Name' ControlType='$ControlType'."
     }
     return [pscustomobject]@{
-        UiaNode = $first
-        CenterX = [int]$first.CenterX
-        CenterY = [int]$first.CenterY
-        Label   = $first.Name
-        Type    = $first.ControlType
+        UiaNode       = $first
+        CenterX       = [int]$first.CenterX
+        CenterY       = [int]$first.CenterY
+        Label         = [string]$first.Name
+        AutomationId  = [string]$first.AutomationId
+        Type          = [string]$first.ControlType
+        TargetHwnd    = $meta.Hwnd
+        TargetTitle   = $meta.Title
+        TargetProcess = $meta.Process
     }
 }
 
@@ -764,15 +1390,34 @@ function Capture-RegionBitmap {
         [int]$CapX,
         [int]$CapY,
         [int]$CapW,
-        [int]$CapH
+        [int]$CapH,
+        [IntPtr]$TargetHwnd = [IntPtr]::Zero,
+        [bool]$PreferPrintWindow = $false
     )
     if ($CapW -le 0 -or $CapH -le 0) {
         throw "Invalid capture dimensions: ${CapW}x${CapH}"
     }
     $bmp = New-Object System.Drawing.Bitmap($CapW, $CapH)
     $gfx = [System.Drawing.Graphics]::FromImage($bmp)
-    $gfx.CopyFromScreen($CapX, $CapY, 0, 0, $bmp.Size)
-    return @{ Bitmap = $bmp; Graphics = $gfx }
+    $method = 'CopyFromScreen'
+    if ($PreferPrintWindow -and $TargetHwnd -ne [IntPtr]::Zero) {
+        $hdc = $gfx.GetHdc()
+        try {
+            $ok = [ComputerUseNative]::PrintWindow($TargetHwnd, $hdc, [ComputerUseNative]::PW_RENDERFULLCONTENT)
+            if (-not $ok) {
+                $ok = [ComputerUseNative]::PrintWindow($TargetHwnd, $hdc, 0)
+            }
+            if ($ok) {
+                $method = 'PrintWindow'
+            }
+        } finally {
+            $gfx.ReleaseHdc($hdc)
+        }
+    }
+    if ($method -ne 'PrintWindow') {
+        $gfx.CopyFromScreen($CapX, $CapY, 0, 0, $bmp.Size)
+    }
+    return @{ Bitmap = $bmp; Graphics = $gfx; Method = $method }
 }
 
 function Get-CaptureBounds {
@@ -782,13 +1427,13 @@ function Get-CaptureBounds {
         [ComputerUseNative]::GetWindowRect($hWnd, [ref]$rect) | Out-Null
         $w = $rect.Right - $rect.Left
         $h = $rect.Bottom - $rect.Top
-        return @{ X = $rect.Left; Y = $rect.Top; W = $w; H = $h }
+        return @{ X = $rect.Left; Y = $rect.Top; W = $w; H = $h; Hwnd = $hWnd }
     }
     if ($null -ne $X -and $null -ne $Y -and $null -ne $Width -and $null -ne $Height) {
-        return @{ X = $X.Value; Y = $Y.Value; W = $Width.Value; H = $Height.Value }
+        return @{ X = $X.Value; Y = $Y.Value; W = $Width.Value; H = $Height.Value; Hwnd = [IntPtr]::Zero }
     }
     $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    return @{ X = $vs.Left; Y = $vs.Top; W = $vs.Width; H = $vs.Height }
+    return @{ X = $vs.Left; Y = $vs.Top; W = $vs.Width; H = $vs.Height; Hwnd = [IntPtr]::Zero }
 }
 
 function Resize-BitmapIfNeeded {
@@ -823,16 +1468,107 @@ function Resize-BitmapIfNeeded {
 switch ($Action) {
     'list-actions' {
         $actions = @(
-            'list-actions', 'screen-info', 'screenshot', 'annotate',
+            'list-actions', 'policy-status', 'check-guard', 'unrule',
+            'screen-info', 'screenshot', 'annotate',
             'windows', 'focus', 'launch', 'window-state', 'wait-window', 'close-window',
             'ui-tree', 'find', 'invoke', 'set-value', 'read-text',
             'move', 'click', 'click-id', 'drag', 'scroll', 'type', 'hotkey',
             'clipboard-get', 'clipboard-set', 'wait'
         )
         [pscustomobject]@{
+            Version = '1.1.0'
             Count   = $actions.Count
             Actions = $actions
         } | ConvertTo-Json -Depth 3
+    }
+
+    'policy-status' {
+        $policy = Get-ActivePolicy
+        $unruleState = Get-UnruleState
+        [pscustomobject]@{
+            Version                   = $policy.Version
+            PolicyPath                = $policy.PolicyPath
+            ReadOnly                  = (Get-EffectiveReadOnly $policy)
+            ConfirmMode               = $policy.ConfirmMode
+            RequireOcclusionCheck     = $policy.RequireOcclusionCheck
+            AutoRefocusOnOcclusion    = $policy.AutoRefocusOnOcclusion
+            RequireForegroundForInput = $policy.RequireForegroundForInput
+            BlockedProcessCount       = $policy.BlockedProcesses.Count
+            BlockedWindowTitleCount   = $policy.BlockedWindowTitles.Count
+            AllowedProcessCount       = $policy.AllowedProcesses.Count
+            DangerousKeywordCount     = $policy.DangerousKeywords.Count
+            DangerousHotkeyCount      = $policy.DangerousHotkeys.Count
+            UnruleActive              = [bool]$unruleState.Active
+            Unrule                    = $unruleState
+        } | ConvertTo-Json -Depth 4
+    }
+
+    'check-guard' {
+        $evalAct = if (-not [string]::IsNullOrWhiteSpace($TargetAction)) { $TargetAction } else { 'click' }
+        $res = Test-ActionGuard -EvalAction $evalAct -TargetTitle $Title -TargetProcess $ProcessName -ControlName $Name -HotkeyChord $Keys
+        $res | ConvertTo-Json -Depth 3
+    }
+
+    'unrule' {
+        $uPath = Resolve-UnrulePath
+        if ($Disable) {
+            if (Test-Path $uPath) {
+                Remove-Item -Path $uPath -Force -ErrorAction SilentlyContinue
+            }
+            Write-AuditLog -ActionName 'unrule-disabled' -Details @{ StateFile = $uPath }
+            [pscustomobject]@{
+                Action    = 'unrule'
+                Active    = $false
+                StateFile = $uPath
+                Message   = 'unrule mode disabled; policy guardrails restored.'
+            } | ConvertTo-Json -Depth 3
+            return
+        }
+
+        if ($Enable) {
+            if ([string]::IsNullOrWhiteSpace($Reason)) {
+                throw "Provide -Reason explaining why the user granted unrule authority."
+            }
+            $dir = Split-Path -Parent $uPath
+            if ($dir -and -not (Test-Path $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            }
+            $now = [DateTimeOffset]::Now
+            $expires = if ($DurationMinutes -gt 0) { $now.AddMinutes($DurationMinutes).ToString('o') } else { $null }
+            $payload = [pscustomobject]@{
+                Active          = $true
+                Reason          = $Reason
+                ActivatedAt     = $now.ToString('o')
+                ExpiresAt       = $expires
+                DurationMinutes = $DurationMinutes
+                ImpactChecklist = $script:ImpactChecklist
+            }
+            $json = $payload | ConvertTo-Json -Depth 4
+            Set-Content -Path $uPath -Value $json -Encoding UTF8
+            Write-AuditLog -ActionName 'unrule-enabled' -Details @{ Reason = $Reason; DurationMinutes = $DurationMinutes; StateFile = $uPath }
+            [pscustomobject]@{
+                Action          = 'unrule'
+                Active          = $true
+                StateFile       = $uPath
+                Reason          = $Reason
+                ActivatedAt     = $payload.ActivatedAt
+                ExpiresAt       = $expires
+                ImpactChecklist = $script:ImpactChecklist
+            } | ConvertTo-Json -Depth 4
+            return
+        }
+
+        $st = Get-UnruleState
+        [pscustomobject]@{
+            Action          = 'unrule'
+            Active          = [bool]$st.Active
+            Source          = $st.Source
+            StateFile       = $st.StateFile
+            Reason          = $st.Reason
+            ActivatedAt     = $st.ActivatedAt
+            ExpiresAt       = $st.ExpiresAt
+            ImpactChecklist = $script:ImpactChecklist
+        } | ConvertTo-Json -Depth 4
     }
 
     'screen-info' {
@@ -865,7 +1601,7 @@ switch ($Action) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
         $bounds = Get-CaptureBounds
-        $cap = Capture-RegionBitmap -CapX $bounds.X -CapY $bounds.Y -CapW $bounds.W -CapH $bounds.H
+        $cap = Capture-RegionBitmap -CapX $bounds.X -CapY $bounds.Y -CapW $bounds.W -CapH $bounds.H -TargetHwnd $bounds.Hwnd -PreferPrintWindow ([bool]$UsePrintWindow)
         $bmp = $cap.Bitmap
         $gfx = $cap.Graphics
         $finalBmp = $bmp
@@ -895,9 +1631,10 @@ switch ($Action) {
             $resized = Resize-BitmapIfNeeded -SourceBmp $bmp -TargetMaxWidth $MaxWidth
             $finalBmp = $resized.Bitmap
             $finalBmp.Save($OutFile, [System.Drawing.Imaging.ImageFormat]::Png)
-            Write-AuditLog -ActionName 'screenshot' -Details @{ OutFile = $OutFile; Width = $finalBmp.Width; Height = $finalBmp.Height }
+            Write-AuditLog -ActionName 'screenshot' -Details @{ OutFile = $OutFile; Width = $finalBmp.Width; Height = $finalBmp.Height; Method = $cap.Method }
             [pscustomobject]@{
                 SavedTo        = (Resolve-Path $OutFile).Path
+                CaptureMethod  = $cap.Method
                 Width          = $finalBmp.Width
                 Height         = $finalBmp.Height
                 OriginalWidth  = $bounds.W
@@ -928,9 +1665,10 @@ switch ($Action) {
         }
 
         $hWnd = Resolve-TargetHandle
+        $winMeta = Get-WindowMetadataByHandle $hWnd
         $nodes = Get-UiaElements -Handle $hWnd -DepthLimit $MaxDepth -NodeLimit $MaxNodes -InteractiveOnly (-not [bool]$AllControls)
         $bounds = Get-CaptureBounds
-        $cap = Capture-RegionBitmap -CapX $bounds.X -CapY $bounds.Y -CapW $bounds.W -CapH $bounds.H
+        $cap = Capture-RegionBitmap -CapX $bounds.X -CapY $bounds.Y -CapW $bounds.W -CapH $bounds.H -TargetHwnd $bounds.Hwnd -PreferPrintWindow ([bool]$UsePrintWindow)
         $bmp = $cap.Bitmap
         $gfx = $cap.Graphics
         $finalBmp = $bmp
@@ -985,6 +1723,11 @@ switch ($Action) {
             $payload = [pscustomobject]@{
                 SavedTo        = (Resolve-Path $OutFile).Path
                 StateFile      = $sf
+                CaptureMethod  = $cap.Method
+                TargetHwnd     = $winMeta.Hwnd
+                TargetPid      = $winMeta.Pid
+                TargetProcess  = $winMeta.Process
+                TargetTitle    = $winMeta.Title
                 Width          = $finalBmp.Width
                 Height         = $finalBmp.Height
                 OriginalWidth  = $bounds.W
@@ -998,7 +1741,7 @@ switch ($Action) {
             }
             $json = $payload | ConvertTo-Json -Depth 5
             Set-Content -Path $sf -Value $json -Encoding UTF8
-            Write-AuditLog -ActionName 'annotate' -Details @{ ElementCount = $elements.Count; OutFile = $OutFile }
+            Write-AuditLog -ActionName 'annotate' -Details @{ ElementCount = $elements.Count; OutFile = $OutFile; TargetTitle = $winMeta.Title }
             $json
         } finally {
             $pen.Dispose(); $badgeBg.Dispose(); $badgeFg.Dispose(); $font.Dispose()
@@ -1018,6 +1761,7 @@ switch ($Action) {
         if (-not $win) {
             throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
         }
+        Assert-ActionAllowed -EvalAction 'focus' -TargetTitle $win.Title -TargetProcess $win.Process | Out-Null
         $ok = [ComputerUseNative]::FocusWindow([IntPtr]$win.Hwnd)
         Write-AuditLog -ActionName 'focus' -Details @{ Title = $win.Title; Pid = $win.Pid; Focused = $ok }
         [pscustomobject]@{
@@ -1032,6 +1776,7 @@ switch ($Action) {
         if ([string]::IsNullOrWhiteSpace($App)) {
             throw "Provide -App (executable name or path) for launch."
         }
+        Assert-ActionAllowed -EvalAction 'launch' -TargetTitle $App -TargetProcess $App | Out-Null
         $spParams = @{ FilePath = $App; PassThru = $true }
         if (-not [string]::IsNullOrWhiteSpace($AppArgs)) {
             $spParams['ArgumentList'] = $AppArgs
@@ -1054,6 +1799,7 @@ switch ($Action) {
         if (-not $win) {
             throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
         }
+        Assert-ActionAllowed -EvalAction 'window-state' -TargetTitle $win.Title -TargetProcess $win.Process | Out-Null
         $hWnd = [IntPtr]$win.Hwnd
         if ($State -eq 'maximize') {
             [ComputerUseNative]::ShowWindow($hWnd, [ComputerUseNative]::SW_MAXIMIZE) | Out-Null
@@ -1104,6 +1850,7 @@ switch ($Action) {
         if (-not $win) {
             throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
         }
+        Assert-ActionAllowed -EvalAction 'close-window' -TargetTitle $win.Title -TargetProcess $win.Process | Out-Null
         $sent = [ComputerUseNative]::PostMessage([IntPtr]$win.Hwnd, [ComputerUseNative]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
         Write-AuditLog -ActionName 'close-window' -Details @{ Title = $win.Title; Pid = $win.Pid }
         [pscustomobject]@{
@@ -1158,6 +1905,8 @@ switch ($Action) {
     'invoke' {
         [ComputerUseNative]::CheckFailSafe()
         $target = Resolve-TargetElement
+        Assert-ActionAllowed -EvalAction 'invoke' -TargetTitle $target.TargetTitle -TargetProcess $target.TargetProcess -ControlName $target.Label -ControlAutoId $target.AutomationId | Out-Null
+
         $method = $null
         if ($target.UiaNode) {
             $el = $target.UiaNode.Element
@@ -1195,6 +1944,7 @@ switch ($Action) {
 
         if (-not $method) {
             if ($FallbackClick) {
+                Assert-PointNotOccluded -TargetHwnd $target.TargetHwnd -TargetTitle $target.TargetTitle -CheckX $target.CenterX -CheckY $target.CenterY
                 Invoke-PhysicalClick -ClickX $target.CenterX -ClickY $target.CenterY -ClickButton 'left' -IsDouble $false
                 $method = 'PhysicalClickFallback'
             } else {
@@ -1216,6 +1966,8 @@ switch ($Action) {
     'set-value' {
         [ComputerUseNative]::CheckFailSafe()
         $target = Resolve-TargetElement
+        Assert-ActionAllowed -EvalAction 'set-value' -TargetTitle $target.TargetTitle -TargetProcess $target.TargetProcess -ControlName $target.Label -ControlAutoId $target.AutomationId | Out-Null
+
         $method = $null
         if ($target.UiaNode) {
             try {
@@ -1226,8 +1978,10 @@ switch ($Action) {
         }
 
         if (-not $method) {
+            Assert-PointNotOccluded -TargetHwnd $target.TargetHwnd -TargetTitle $target.TargetTitle -CheckX $target.CenterX -CheckY $target.CenterY
             Invoke-PhysicalClick -ClickX $target.CenterX -ClickY $target.CenterY -ClickButton 'left' -IsDouble $false
             Start-Sleep -Milliseconds 60
+            Assert-TargetForeground -TargetHwnd $target.TargetHwnd -TargetTitle $target.TargetTitle
             $ctrl = Resolve-VirtualKey 'ctrl'
             $aKey = Resolve-VirtualKey 'a'
             [ComputerUseNative]::SendKeyChord([uint16[]]@($ctrl, $aKey))
@@ -1290,6 +2044,7 @@ switch ($Action) {
     'move' {
         [ComputerUseNative]::CheckFailSafe()
         if ($null -eq $X -or $null -eq $Y) { throw "Provide -X and -Y for move." }
+        Assert-ActionAllowed -EvalAction 'move' | Out-Null
         [ComputerUseNative]::SetCursorPos($X.Value, $Y.Value) | Out-Null
         Write-AuditLog -ActionName 'move' -Details @{ X = $X.Value; Y = $Y.Value }
         [pscustomobject]@{ Action = 'move'; X = $X.Value; Y = $Y.Value } | ConvertTo-Json
@@ -1298,21 +2053,45 @@ switch ($Action) {
     'click' {
         [ComputerUseNative]::CheckFailSafe()
         if ($null -ne $X -and $null -ne $Y) {
-            Invoke-PhysicalClick -ClickX $X.Value -ClickY $Y.Value -ClickButton $Button -IsDouble ([bool]$Double)
             $cx = $X.Value; $cy = $Y.Value
         } else {
             $pt = New-Object ComputerUseNative+POINT
             [ComputerUseNative]::GetCursorPos([ref]$pt) | Out-Null
-            Invoke-PhysicalClick -ClickX $pt.X -ClickY $pt.Y -ClickButton $Button -IsDouble ([bool]$Double)
             $cx = $pt.X; $cy = $pt.Y
         }
-        Write-AuditLog -ActionName 'click' -Details @{ Button = $Button; Double = [bool]$Double; X = $cx; Y = $cy }
+
+        $targetHwnd = 0
+        $targetTitle = ''
+        $targetProc = ''
+        if (-not [string]::IsNullOrWhiteSpace($Title) -or $TargetPid -gt 0) {
+            $win = Find-TargetWindow
+            if (-not $win) {
+                throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
+            }
+            $targetHwnd = [long]$win.Hwnd
+            $targetTitle = $win.Title
+            $targetProc = $win.Process
+        }
+
+        $probe = Probe-PointTarget -px $cx -py $cy
+        if ([string]::IsNullOrWhiteSpace($targetTitle)) { $targetTitle = $probe.Title }
+        if ([string]::IsNullOrWhiteSpace($targetProc)) { $targetProc = $probe.Process }
+
+        Assert-ActionAllowed -EvalAction 'click' -TargetTitle $targetTitle -TargetProcess $targetProc -ControlName $probe.ControlName -ControlAutoId $probe.ControlAutoId | Out-Null
+        if ($targetHwnd -gt 0) {
+            Assert-PointNotOccluded -TargetHwnd $targetHwnd -TargetTitle $targetTitle -CheckX $cx -CheckY $cy
+        }
+
+        Invoke-PhysicalClick -ClickX $cx -ClickY $cy -ClickButton $Button -IsDouble ([bool]$Double)
+        Write-AuditLog -ActionName 'click' -Details @{ Button = $Button; Double = [bool]$Double; X = $cx; Y = $cy; Title = $targetTitle }
         [pscustomobject]@{ Action = 'click'; Button = $Button; Double = [bool]$Double; X = $cx; Y = $cy } | ConvertTo-Json
     }
 
     'click-id' {
         if ($null -eq $Id) { throw "Provide -Id (from annotate) for click-id." }
         $target = Resolve-TargetElement
+        Assert-ActionAllowed -EvalAction 'click-id' -TargetTitle $target.TargetTitle -TargetProcess $target.TargetProcess -ControlName $target.Label -ControlAutoId $target.AutomationId | Out-Null
+        Assert-PointNotOccluded -TargetHwnd $target.TargetHwnd -TargetTitle $target.TargetTitle -CheckX $target.CenterX -CheckY $target.CenterY
         Invoke-PhysicalClick -ClickX $target.CenterX -ClickY $target.CenterY -ClickButton $Button -IsDouble ([bool]$Double)
         Write-AuditLog -ActionName 'click-id' -Details @{ Id = $Id.Value; Label = $target.Label; X = $target.CenterX; Y = $target.CenterY }
         [pscustomobject]@{
@@ -1332,6 +2111,27 @@ switch ($Action) {
         if ($null -eq $X -or $null -eq $Y -or $null -eq $ToX -or $null -eq $ToY) {
             throw "Provide -X, -Y, -ToX, and -ToY for drag."
         }
+        $targetHwnd = 0
+        $targetTitle = ''
+        $targetProc = ''
+        if (-not [string]::IsNullOrWhiteSpace($Title) -or $TargetPid -gt 0) {
+            $win = Find-TargetWindow
+            if (-not $win) {
+                throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
+            }
+            $targetHwnd = [long]$win.Hwnd
+            $targetTitle = $win.Title
+            $targetProc = $win.Process
+        } else {
+            $probe = Probe-PointTarget -px $X.Value -py $Y.Value
+            $targetTitle = $probe.Title
+            $targetProc = $probe.Process
+        }
+        Assert-ActionAllowed -EvalAction 'drag' -TargetTitle $targetTitle -TargetProcess $targetProc | Out-Null
+        if ($targetHwnd -gt 0) {
+            Assert-PointNotOccluded -TargetHwnd $targetHwnd -TargetTitle $targetTitle -CheckX $X.Value -CheckY $Y.Value
+        }
+
         [ComputerUseNative]::SetCursorPos($X.Value, $Y.Value) | Out-Null
         Start-Sleep -Milliseconds 40
         [ComputerUseNative]::MouseEvent([ComputerUseNative]::MOUSEEVENTF_LEFTDOWN)
@@ -1351,7 +2151,23 @@ switch ($Action) {
 
     'scroll' {
         [ComputerUseNative]::CheckFailSafe()
+        $targetHwnd = 0
+        $targetTitle = ''
+        $targetProc = ''
+        if (-not [string]::IsNullOrWhiteSpace($Title) -or $TargetPid -gt 0) {
+            $win = Find-TargetWindow
+            if (-not $win) {
+                throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
+            }
+            $targetHwnd = [long]$win.Hwnd
+            $targetTitle = $win.Title
+            $targetProc = $win.Process
+        }
+        Assert-ActionAllowed -EvalAction 'scroll' -TargetTitle $targetTitle -TargetProcess $targetProc | Out-Null
         if ($null -ne $X -and $null -ne $Y) {
+            if ($targetHwnd -gt 0) {
+                Assert-PointNotOccluded -TargetHwnd $targetHwnd -TargetTitle $targetTitle -CheckX $X.Value -CheckY $Y.Value
+            }
             [ComputerUseNative]::SetCursorPos($X.Value, $Y.Value) | Out-Null
             Start-Sleep -Milliseconds 30
         }
@@ -1364,19 +2180,53 @@ switch ($Action) {
 
     'type' {
         [ComputerUseNative]::CheckFailSafe()
+        $targetHwnd = 0
+        $fgMeta = Get-WindowMetadataByHandle ([ComputerUseNative]::GetRootForegroundWindow())
+        $targetTitle = $fgMeta.Title
+        $targetProc = $fgMeta.Process
+        if (-not [string]::IsNullOrWhiteSpace($Title) -or $TargetPid -gt 0) {
+            $win = Find-TargetWindow
+            if (-not $win) {
+                throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
+            }
+            $targetHwnd = [long]$win.Hwnd
+            $targetTitle = $win.Title
+            $targetProc = $win.Process
+        }
+        Assert-ActionAllowed -EvalAction 'type' -TargetTitle $targetTitle -TargetProcess $targetProc | Out-Null
+        if ($targetHwnd -gt 0) {
+            Assert-TargetForeground -TargetHwnd $targetHwnd -TargetTitle $targetTitle
+        }
         if ($null -eq $Text) { $Text = '' }
         if ($UseClipboard) {
             Send-TextViaClipboard -InputText $Text
         } else {
             [ComputerUseNative]::SendUnicodeText($Text)
         }
-        Write-AuditLog -ActionName 'type' -Details @{ Length = $Text.Length; UseClipboard = [bool]$UseClipboard }
+        Write-AuditLog -ActionName 'type' -Details @{ Length = $Text.Length; UseClipboard = [bool]$UseClipboard; Title = $targetTitle }
         [pscustomobject]@{ Action = 'type'; Length = $Text.Length; UseClipboard = [bool]$UseClipboard } | ConvertTo-Json
     }
 
     'hotkey' {
         [ComputerUseNative]::CheckFailSafe()
         if ([string]::IsNullOrWhiteSpace($Keys)) { throw "Provide -Keys (e.g. 'Ctrl+L' or 'Alt+Tab')." }
+        $targetHwnd = 0
+        $fgMeta = Get-WindowMetadataByHandle ([ComputerUseNative]::GetRootForegroundWindow())
+        $targetTitle = $fgMeta.Title
+        $targetProc = $fgMeta.Process
+        if (-not [string]::IsNullOrWhiteSpace($Title) -or $TargetPid -gt 0) {
+            $win = Find-TargetWindow
+            if (-not $win) {
+                throw "No visible window matched Title='$Title' TargetPid=$TargetPid"
+            }
+            $targetHwnd = [long]$win.Hwnd
+            $targetTitle = $win.Title
+            $targetProc = $win.Process
+        }
+        Assert-ActionAllowed -EvalAction 'hotkey' -TargetTitle $targetTitle -TargetProcess $targetProc -HotkeyChord $Keys | Out-Null
+        if ($targetHwnd -gt 0) {
+            Assert-TargetForeground -TargetHwnd $targetHwnd -TargetTitle $targetTitle
+        }
         $parts = $Keys -split '\+'
         $vks = @()
         foreach ($p in $parts) {
@@ -1388,7 +2238,7 @@ switch ($Action) {
             [ComputerUseNative]::SendKeyChord([uint16[]]$vks)
             if ($r -lt ($times - 1)) { Start-Sleep -Milliseconds 50 }
         }
-        Write-AuditLog -ActionName 'hotkey' -Details @{ Keys = $Keys; Repeat = $times }
+        Write-AuditLog -ActionName 'hotkey' -Details @{ Keys = $Keys; Repeat = $times; Title = $targetTitle }
         [pscustomobject]@{ Action = 'hotkey'; Keys = $Keys; Repeat = $times } | ConvertTo-Json
     }
 
@@ -1403,6 +2253,7 @@ switch ($Action) {
     }
 
     'clipboard-set' {
+        Assert-ActionAllowed -EvalAction 'clipboard-set' | Out-Null
         if ($null -eq $Text) { $Text = '' }
         Set-Clipboard -Value $Text
         Write-AuditLog -ActionName 'clipboard-set' -Details @{ Length = $Text.Length }
