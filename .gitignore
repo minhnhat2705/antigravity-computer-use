@@ -1,0 +1,9 @@
+*.png
+*.jpg
+*.jpeg
+*.log
+*.jsonl
+computer_use_som.json
+.DS_Store
+Thumbs.db
+desktop.ini
